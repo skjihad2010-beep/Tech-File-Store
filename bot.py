@@ -127,6 +127,15 @@ def save_image(file_id, uid, kind):
     t = sniff_image(buf)
     if not t:
         return None
+    # 1) preferred: let the Mini App server store it (identical to the Admin Panel photo upload)
+    st, j = node_post("/api/internal/bot-upload-image",
+                      {"base64": base64.b64encode(buf).decode(), "kind": kind, "uploadedBy": uid})
+    if st == 200 and j and j.get("ok") and j.get("url"):
+        return j["url"]
+    if st not in (None, 403, 404):
+        log.warning("bot-upload-image failed: %s %s", st, j)
+        return None
+    # 2) fallback (old server without the endpoint): write straight to Firebase
     now = int(time.time() * 1000)
     media_id = f"img_{base36(now)}_{secrets.token_hex(6)}"
     ok = db_put(f"uploadedMedia/{media_id}", {
@@ -144,6 +153,21 @@ def base36(n):
         n, r = divmod(n, 36)
         out = chars[r] + out
     return out or "0"
+
+
+def node_post(path, payload, timeout=60):
+    """Call the Node (Mini App) server. Returns (status_code, json) or (None, None) when it can't be reached."""
+    if not APP_URL:
+        return None, None
+    secret = hashlib.sha256(("tfs-webhook:" + BOT_TOKEN).encode()).hexdigest()[:40]
+    try:
+        r = requests.post(f"{APP_URL}{path}", json=payload, headers={"x-bot-secret": secret}, timeout=timeout)
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, None
+    except Exception:
+        return None, None
 
 
 def refresh_storefront():
@@ -228,6 +252,16 @@ def save_product(uid, s):
     d, f = s["d"], s["file"]
     if not f:
         return None, "ফাইল পাওয়া যায়নি।"
+    # 1) preferred: Mini App server creates product + file record (same code path as the server uses for everything else)
+    st, j = node_post("/api/internal/bot-save-product", {
+        "product": d, "uploadedBy": uid,
+        "file": {"tgFileId": f["file_id"], "name": f["name"], "size": f["size"]}})
+    if st == 200 and j and j.get("ok"):
+        return j.get("productId"), None
+    if st not in (None, 403, 404):
+        log.warning("bot-save-product failed: %s %s", st, j)
+        return None, (j or {}).get("error") or "সার্ভারে প্রোডাক্ট সেভ হয়নি। আবার চেষ্টা করুন।"
+    # 2) fallback (old server without the endpoint): write straight to Firebase
     now = int(time.time() * 1000)
     rec_id = "zip_tgbot_" + secrets.token_hex(12)
     product = {
